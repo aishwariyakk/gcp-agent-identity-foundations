@@ -1,0 +1,42 @@
+# Cloud Shell / Home directory dotfiles & local state
+/.*
+!/.gitignore
+/README-cloudshell.txt
+/apex_labs/
+
+# Secrets & Environment variables (NEVER commit real .env files)
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+!**/.env.example
+*.key
+*.pem
+*credentials*.json
+
+# Python / uv / build / test caches
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+**/.venv/
+venv/
+env/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Deployment & temporary artifacts
+deployment_metadata.json
+**/deployment_metadata.json
+*.bak
+*.tmp
+*.log
+.DS_Store
