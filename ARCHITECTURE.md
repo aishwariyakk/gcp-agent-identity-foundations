@@ -52,11 +52,47 @@ Each deployed agent workload authenticates to Google Cloud using a non-exportabl
   - **3-Legged OAuth (3LO) Auth Provider:** Supports user-delegated authorization code + PKCE flows when acting on behalf of an end user.
 - **IAM-Enforced Access Control:** Every auth provider has its own IAM policy. Only principals granted **Agent Identity User** (`roles/agentidentity.user`) on a specific auth provider can resolve credentials from it. Revoking the IAM binding immediately cuts off access without redeploying the agent.
 
-<p align="center">
-  <img src="assets/two-runtimes-two-identities.png" alt="Two Runtimes Presenting Distinct Identities to Agent Identity Auth Manager" width="850" />
-  <br />
-  <em>Figure 1 — Identity-to-provider IAM bindings across Vertex AI Agent Runtime (SPIFFE principal) and Cloud Run (Service Account). Note: Earlier preview diagrams label resources as <code>connectors</code> / <code>roles/iamconnectors.user</code>, which map to <code>authProviders</code> and <code>roles/agentidentity.user</code> in the current <code>gcloud alpha agent-identity auth-providers</code> CLI.</em>
-</p>
+### 1.3 Identity & IAM Trust Boundary
+
+```mermaid
+flowchart LR
+    subgraph Workloads["Compute Workloads (us-central1)"]
+        RE["ReasoningEngine: github-agent-v2"]
+        CR["Cloud Run: salesforce-agent"]
+    end
+
+    subgraph IdentityPlane["Google Cloud Workload Identity Plane"]
+        SPIFFE["Federated SPIFFE Principal (agents.global.org-ORG_ID.system.id.goog)"]
+        STS["Security Token Service (sts.googleapis.com)"]
+        ADC["Cloud Run Metadata Server (serviceAccount:SF_SA)"]
+        RE --> SPIFFE --> STS
+        CR --> ADC
+    end
+
+    subgraph IAMPlane["Resource-Level IAM Policy"]
+        IAM1["Binding: roles/agentidentity.user (github-mcp-auth-provider)"]
+        IAM2["Binding: roles/agentidentity.user (salesforce-2lo-auth-provider)"]
+        STS --> IAM1
+        ADC --> IAM2
+    end
+
+    subgraph VaultPlane["Agent Identity Auth Manager"]
+        P1["AuthProvider: github-mcp-auth-provider (Stored GitHub PAT)"]
+        P2["AuthProvider: salesforce-2lo-auth-provider (Stored Client ID + Secret)"]
+        IAM1 -->|"Authorized"| P1
+        IAM2 -->|"Authorized"| P2
+    end
+
+    classDef workload fill:#EFF6FF,stroke:#2563EB,stroke-width:2px,color:#1E3A8A
+    classDef idplane fill:#FEFCE8,stroke:#CA8A04,stroke-width:2px,color:#713F12
+    classDef iamplane fill:#FFF7ED,stroke:#EA580C,stroke-width:2px,color:#7C2D12
+    classDef vaultplane fill:#ECFDF5,stroke:#059669,stroke-width:2px,color:#064E3B
+
+    class RE,CR workload
+    class SPIFFE,STS,ADC idplane
+    class IAM1,IAM2 iamplane
+    class P1,P2 vaultplane
+```
 
 ---
 
@@ -82,18 +118,28 @@ sequenceDiagram
     participant AM as "Auth Manager (github-mcp-auth-provider)"
     participant MCP as "GitHub MCP Server (api.githubcopilot.com)"
 
-    Note over Agent,ADK: Module Import: CredentialManager.register_auth_provider(GcpAuthProvider())<br/>github_auth_scheme = GcpAuthProviderScheme(name=GITHUB_AUTH_PROVIDER_URI)
+    rect rgb(239, 246, 255)
+        Note over Agent,ADK: Module Import: CredentialManager.register_auth_provider(GcpAuthProvider())
+        Note over Agent,ADK: Scheme: GcpAuthProviderScheme(name=GITHUB_AUTH_PROVIDER_URI)
+    end
 
     Client->>Agent: POST /a2a/agent (JSON-RPC: "List all my open GitHub issues")
-    Agent->>ADK: Gemini selects MCP tool (e.g. search_issues / list_issues)
-    ADK->>AM: Request credential for github-mcp-auth-provider<br/>(Authenticated via SPIFFE Workload Identity + STS)
-    AM-->>AM: Verify IAM binding: roles/agentidentity.user on SPIFFE principal
-    AM-->>ADK: Return AuthCredential (API Key in http.credentials / additional_headers)
-    ADK->>Agent: Invoke github_header_provider(readonly_ctx)
-    Agent-->>ADK: Extract token & return {"Authorization": "Bearer <token>"}
-    ADK->>MCP: Streamable HTTP MCP Tool Call + Authorization Header
-    MCP-->>ADK: JSON Tool Result (Repositories / Open Issues)
-    ADK-->>Agent: Tool response context
+    Agent->>ADK: Gemini selects MCP tool (search_issues / list_issues)
+
+    rect rgb(236, 253, 245)
+        ADK->>AM: Resolve github-mcp-auth-provider (SPIFFE Workload Identity + STS)
+        AM->>AM: Check IAM: roles/agentidentity.user on SPIFFE principal
+        AM-->>ADK: AuthCredential (API key in http.credentials / additional_headers)
+    end
+
+    rect rgb(245, 243, 255)
+        ADK->>Agent: Call github_header_provider(readonly_ctx)
+        Agent-->>ADK: Return {"Authorization": "Bearer <token>"}
+        ADK->>MCP: Streamable HTTP POST + Authorization Bearer Header
+        MCP-->>ADK: JSON MCP Tool Result (Repositories & Issues)
+    end
+
+    ADK-->>Agent: Structured tool output
     Agent-->>Client: Synthesized A2A Artifact Response
 ```
 
@@ -112,29 +158,34 @@ sequenceDiagram
     participant Fn as "search_salesforce(query, credential)"
     participant SFAPI as "Salesforce REST / SOSL API"
 
-    Note over Agent,Tool: Module Import: CredentialManager.register_auth_provider(GcpAuthProvider())<br/>AuthConfig(auth_scheme=GcpAuthProviderScheme(name=SALESFORCE_AUTH_PROVIDER_URI))
+    rect rgb(239, 246, 255)
+        Note over Agent,Tool: Module Import: CredentialManager.register_auth_provider(GcpAuthProvider())
+        Note over Agent,Tool: AuthConfig(auth_scheme=GcpAuthProviderScheme(name=SALESFORCE_AUTH_PROVIDER_URI))
+    end
 
     Client->>Agent: POST /a2a/app (JSON-RPC: "Search for ADRs about timeouts")
     Agent->>Tool: Gemini invokes search_salesforce(query="timeouts ADR")
-    Tool->>AM: Resolve salesforce-2lo-auth-provider<br/>(Authenticated via Cloud Run Service Account ADC)
-    AM-->>AM: Verify IAM binding: roles/agentidentity.user on Service Account
-    AM->>SFOAuth: POST grant_type=client_credentials (stored client_id & client_secret)
-    SFOAuth-->>AM: Return app-only OAuth2 access_token (cached & auto-refreshed)
-    AM-->>Tool: Return AuthCredential (oauth2.access_token)
-    Tool->>Fn: Call search_salesforce(query, credential=AuthCredential)
-    Fn->>SFAPI: GET /services/data/v62.0/search?q=FIND {...} (Bearer <access_token>)
-    SFAPI-->>Fn: Matching ContentVersion metadata records
-    Fn->>SFAPI: GET /sobjects/ContentVersion/{id}/VersionData (top 5 hits)
-    SFAPI-->>Fn: Raw .docx / .pdf / .md bytes -> extracted 1500-char text snippet
-    Fn-->>Agent: {"status": "success", "data": [{"name", "url", "snippet"}]}
-    Agent-->>Client: Synthesized A2A Response with cited Salesforce File URLs & quotes
-```
 
-<p align="center">
-  <img src="assets/salesforce-2lo-auth-flow.png" alt="Salesforce 2-Legged OAuth Sequence Flow through ADK AuthenticatedFunctionTool" width="900" />
-  <br />
-  <em>Figure 2 — End-to-end 11-step sequence for the Salesforce 2-legged OAuth flow: Auth Manager performs the client-credentials grant against Salesforce My Domain and ADK injects the resulting <code>AuthCredential</code> directly into <code>search_salesforce()</code>.</em>
-</p>
+    rect rgb(236, 253, 245)
+        Tool->>AM: Resolve salesforce-2lo-auth-provider (Cloud Run SA via ADC)
+        AM->>AM: Check IAM: roles/agentidentity.user on Service Account
+        AM->>SFOAuth: POST grant_type=client_credentials (client_id + client_secret)
+        SFOAuth-->>AM: OAuth2 access_token (cached & auto-refreshed by Auth Manager)
+        AM-->>Tool: AuthCredential (oauth2.access_token)
+    end
+
+    rect rgb(245, 243, 255)
+        Note over Tool,Fn: Function Tool Pattern: ADK injects AuthCredential as hidden Python argument
+        Tool->>Fn: Call search_salesforce(query, credential=AuthCredential)
+        Fn->>SFAPI: GET /services/data/v62.0/search?q=FIND {...} (Bearer <access_token>)
+        SFAPI-->>Fn: Matching ContentVersion records
+        Fn->>SFAPI: GET /sobjects/ContentVersion/{id}/VersionData (top 5 hits)
+        SFAPI-->>Fn: File bytes (.docx / .pdf / .md) -> 1500-char text excerpt
+    end
+
+    Fn-->>Agent: {"status": "success", "data": [{"name", "url", "snippet"}]}
+    Agent-->>Client: Synthesized A2A Response citing Salesforce Files & snippets
+```
 
 ---
 
@@ -149,10 +200,27 @@ sequenceDiagram
 | `agents/github-agent/agent/main.py` | Plain FastAPI server building A2A routes dynamically. | Unchanged: uses ADK's `AgentCardBuilder` at `@app.on_event("startup")` to register `/a2a/agent` dynamically. |
 | `agents/github-agent/deploy_with_identity.sh` | Single-step `agents-cli deploy` without workload identity. | Two-phase REST deployment: provisions `ReasoningEngine` with `identityType: AGENT_IDENTITY` first, grants baseline IAM roles to the SPIFFE principal, then `PATCH`es source code without touching `identityType`. |
 
+#### Two-Phase Agent Runtime Provisioning Flow (`deploy_with_identity.sh`)
+
+```mermaid
+flowchart LR
+    S1["Phase 1: POST /reasoningEngines (spec.identityType = AGENT_IDENTITY only)"]
+    S2["Phase 2: Bind Baseline Project IAM Roles to Provisioned SPIFFE Principal"]
+    S3["Phase 3: PATCH /reasoningEngines/{id} (Upload Source Archive, Exclude identityType)"]
+    S4["Phase 4: Bind roles/agentidentity.user on github-mcp-auth-provider"]
+
+    S1 -->|"Provisions SPIFFE ID"| S2 -->|"IAM Ready"| S3 -->|"Container Healthy"| S4
+
+    classDef step fill:#EFF6FF,stroke:#2563EB,stroke-width:2px,color:#1E3A8A
+    classDef final fill:#ECFDF5,stroke:#059669,stroke-width:2px,color:#064E3B
+    class S1,S2,S3 step
+    class S4 final
+```
+
 **Key Engineering Details (`github-agent`):**
 1. **Closure Binding in `github_mcp_toolset()`:** Inside `agent/agent.py`, `github_header_provider` inspects `toolset.get_auth_config()` to retrieve the credential resolved by ADK. Assigning `toolset = McpToolset(...)` to the enclosing scope variable before returning ensures `toolset` is non-`None` when `github_header_provider` executes at request time.
 2. **Dynamic A2A Card Construction (`main.py`):** Rather than using `adk api_server --a2a` (whose static-agent-card loader path can raise an `UnboundLocalError` and skip A2A route registration), `main.py` invokes `AgentCardBuilder` dynamically during FastAPI startup—matching `agents-cli`'s internal pattern.
-3. **Why Two-Phase Deployment (`deploy_with_identity.sh`):** Combining `identityType: "AGENT_IDENTITY"` creation and inline source deployment in a single `ReasoningEngine` API call causes Vertex AI Agent Runtime to fail startup (`failed to start and cannot serve traffic`). Splitting provisioning (Step 1: `POST /reasoningEngines` with `identityType` only) from code upload (Step 3: `PATCH` with `updateMask` excluding `identityType`) allows the SPIFFE identity pool and baseline IAM bindings to propagate cleanly before container startup.
+3. **Why Two-Phase Deployment (`deploy_with_identity.sh`):** Combining `identityType: "AGENT_IDENTITY"` creation and inline source deployment in a single `ReasoningEngine` API call causes Vertex AI Agent Runtime to fail startup (`failed to start and cannot serve traffic`). Splitting provisioning (Phase 1) from code upload (Phase 3, with `updateMask` excluding `identityType`) allows the SPIFFE identity pool and baseline IAM bindings to propagate cleanly before container startup.
 
 ---
 

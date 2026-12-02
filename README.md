@@ -17,7 +17,7 @@
 ## Executive Summary
 
 ### The Problem: Hardcoded Tool Secrets
-In early-stage multi-agent systems, external tool credentials—such as personal access tokens (PATs) or OAuth client keys and secrets—are frequently injected via `.env` files or deployment environment variables. Every secret baked into an agent configuration expands the blast radius: anyone with config read access can inspect raw credentials, and rotating a compromised key requires updating and redeploying every agent that consumes it.
+In early-stage multi-agent systems, external tool credentials—such as personal access tokens (PATs) or OAuth client keys and secrets—are frequently injected via `.env` files or container environment variables. Every secret baked into an agent configuration expands the blast radius: anyone with config read access can inspect raw credentials, and rotating a compromised key requires updating and redeploying every agent that consumes it.
 
 ### The Solution: Agent Identity + Auth Manager
 **Agent Identity Auth Manager** eliminates embedded tool secrets by separating *who the agent is* from *what external credentials it may use*:
@@ -26,64 +26,128 @@ In early-stage multi-agent systems, external tool credentials—such as personal
 - **Centralized, IAM-Governed Vault:** Third-party API keys and OAuth client credentials live exclusively inside **Auth Providers** managed by Auth Manager. Access to each provider is enforced by Google Cloud IAM (`roles/agentidentity.user`).
 - **Just-in-Time Resolution & Token Refresh:** At tool-call time, the **Google Agent Development Kit (ADK)** exchanges the agent's identity for a resolved credential (automatically performing OAuth 2.0 client-credentials grants and token refreshes) and injects it directly into the outbound MCP header or Python tool call. Credentials can be rotated or revoked centrally with **zero code changes and zero redeployments**.
 
-<p align="center">
-  <img src="assets/before-after-auth-manager.png" alt="Before and After: Hardcoded Secrets in Agent vs. Centralized Credentials in Agent Identity Auth Manager" width="850" />
-  <br />
-  <em>Figure 1 — Architectural shift from per-agent hardcoded <code>.env</code> secrets to identity-based, just-in-time credential resolution via Agent Identity Auth Manager.</em>
-</p>
+### Transformation Overview: Before vs. After
+
+```mermaid
+flowchart TB
+    subgraph Before["BEFORE: Secrets Embedded in Agent Deployments"]
+        direction LR
+        B_GH["github-agent (Agent Runtime)"] -->|"Hardcoded GITHUB_TOKEN in .env"| B_MCP["GitHub MCP Server"]
+        B_SF["salesforce-agent (Cloud Run)"] -->|"Hardcoded CLIENT_ID & SECRET in .env"| B_SFAPI["Salesforce REST / SOSL API"]
+    end
+
+    subgraph After["AFTER: Zero-Secret Identity-Based Resolution"]
+        direction LR
+        A_GH["github-agent-v2 (Agent Runtime)"] -->|"SPIFFE Workload Identity"| AM["Agent Identity Auth Manager"]
+        A_SF["salesforce-agent (Cloud Run)"] -->|"Service Account (ADC)"| AM
+        AM -->|"API-Key Auth Provider"| A_MCP["GitHub MCP Server"]
+        AM -->|"2LO Auth Provider (Auto-Refresh)"| A_SFAPI["Salesforce REST / SOSL API"]
+    end
+
+    Before ==>|"Refactor with ADK + Auth Manager"| After
+
+    classDef risk fill:#FEF2F2,stroke:#DC2626,stroke-width:2px,color:#7F1D1D
+    classDef agent fill:#EFF6FF,stroke:#2563EB,stroke-width:2px,color:#1E3A8A
+    classDef vault fill:#ECFDF5,stroke:#059669,stroke-width:2px,color:#064E3B
+    classDef ext fill:#F5F3FF,stroke:#7C3AED,stroke-width:2px,color:#4C1D95
+
+    class B_GH,B_SF risk
+    class A_GH,A_SF agent
+    class AM vault
+    class B_MCP,B_SFAPI,A_MCP,A_SFAPI ext
+```
 
 ---
 
-## High-Level Architecture
+## High-Level System Architecture
 
 ```mermaid
 flowchart LR
     Caller["A2A Caller / Code Assist Root Agent"]
 
-    subgraph GCP["Google Cloud Project"]
-        subgraph AR["Vertex AI Agent Runtime (us-central1)"]
-            GH["github-agent-v2<br/>(ADK + McpToolset)"]
-            SPIFFE["SPIFFE Workload Identity<br/>(principal://agents.global.org-.../reasoningEngines/ID)"]
+    subgraph GCP["Google Cloud Project (us-central1)"]
+        subgraph AR["Vertex AI Agent Runtime"]
+            GH["github-agent-v2 (ADK + McpToolset)"]
+            SPIFFE["SPIFFE Federated Identity (principal://agents.global.org-...)"]
             GH --- SPIFFE
         end
 
-        subgraph CR["Cloud Run (us-central1)"]
-            SF["salesforce-agent<br/>(ADK + AuthenticatedFunctionTool)"]
-            SA["Cloud Run Service Account<br/>(ADC Identity)"]
+        subgraph CR["Cloud Run Serverless"]
+            SF["salesforce-agent (ADK + AuthenticatedFunctionTool)"]
+            SA["Cloud Run Service Account (serviceAccount:...@developer...)"]
             SF --- SA
         end
 
-        subgraph AM["Agent Identity Auth Manager (us-central1)"]
-            GHProv["github-mcp-auth-provider<br/>(API-Key Provider)"]
-            SFProv["salesforce-2lo-auth-provider<br/>(2-Legged OAuth Provider)"]
+        subgraph Vault["Agent Identity Auth Manager"]
+            GHProv["github-mcp-auth-provider (API-Key)"]
+            SFProv["salesforce-2lo-auth-provider (2-Legged OAuth)"]
         end
     end
 
-    subgraph External["External SaaS & Tool Endpoints"]
-        GHMCP["GitHub Copilot MCP Server<br/>(api.githubcopilot.com/mcp)"]
-        SFOAuth["Salesforce OAuth2 Token Endpoint<br/>(/services/oauth2/token)"]
-        SFAPI["Salesforce REST / SOSL Files API<br/>(ContentVersion Search & Download)"]
+    subgraph SaaS["External SaaS & Tool Endpoints"]
+        GHMCP["GitHub Copilot MCP Server (api.githubcopilot.com/mcp)"]
+        SFOAuth["Salesforce Token Endpoint (/services/oauth2/token)"]
+        SFAPI["Salesforce REST / SOSL Files API (ContentVersion)"]
     end
 
     Caller -->|"A2A JSON-RPC"| GH
     Caller -->|"A2A JSON-RPC"| SF
 
-    SPIFFE -->|"roles/agentidentity.user"| GHProv
-    SA -->|"roles/agentidentity.user"| SFProv
+    SPIFFE -->|"IAM: roles/agentidentity.user"| GHProv
+    SA -->|"IAM: roles/agentidentity.user"| SFProv
 
     GHProv -.->|"Resolves API Key"| GH
-    GH -->|"header_provider:<br/>Authorization: Bearer"| GHMCP
+    GH -->|"header_provider (Bearer Token)"| GHMCP
 
-    SFProv -->|"Client-Credentials Grant<br/>& Auto-Refresh"| SFOAuth
+    SFProv -->|"Client-Credentials Grant"| SFOAuth
     SFProv -.->|"Injects AuthCredential"| SF
-    SF -->|"Bearer Token + SOSL Query"| SFAPI
+    SF -->|"Bearer Token + SOSL Search"| SFAPI
+
+    classDef caller fill:#F8FAFC,stroke:#475569,stroke-width:2px,color:#0F172A
+    classDef agent fill:#EFF6FF,stroke:#2563EB,stroke-width:2px,color:#1E3A8A
+    classDef id fill:#FEFCE8,stroke:#CA8A04,stroke-width:2px,color:#713F12
+    classDef vault fill:#ECFDF5,stroke:#059669,stroke-width:2px,color:#064E3B
+    classDef ext fill:#F5F3FF,stroke:#7C3AED,stroke-width:2px,color:#4C1D95
+
+    class Caller caller
+    class GH,SF agent
+    class SPIFFE,SA id
+    class GHProv,SFProv vault
+    class GHMCP,SFOAuth,SFAPI ext
 ```
 
 ---
 
 ## Two Runtimes, Two Identities
 
-Because the two specialist agents run on different serverless compute platforms, they present different Google-managed identities to Auth Manager and use distinct ADK credential delivery mechanisms suited to their tool protocols:
+Because the two specialist agents run on different serverless compute platforms, they present different Google-managed identities to Auth Manager and use distinct ADK credential delivery patterns tailored to their tool protocols:
+
+```mermaid
+flowchart LR
+    subgraph Path1["Pipeline 1: Remote MCP Server on Agent Runtime"]
+        direction LR
+        P1_R["Agent Runtime ReasoningEngine"] --> P1_I["SPIFFE Principal (principal://...)"]
+        P1_I -->|"roles/agentidentity.user"| P1_P["github-mcp-auth-provider (API-Key)"]
+        P1_P --> P1_D["McpToolset + header_provider (HTTP Header Injection)"]
+    end
+
+    subgraph Path2["Pipeline 2: Native Python Tool on Cloud Run"]
+        direction LR
+        P2_R["Cloud Run Service"] --> P2_I["Service Account (serviceAccount:...)"]
+        P2_I -->|"roles/agentidentity.user"| P2_P["salesforce-2lo-auth-provider (2LO OAuth)"]
+        P2_P --> P2_D["AuthenticatedFunctionTool (Python Arg Injection)"]
+    end
+
+    classDef runtime fill:#EFF6FF,stroke:#2563EB,stroke-width:2px,color:#1E3A8A
+    classDef identity fill:#FEFCE8,stroke:#CA8A04,stroke-width:2px,color:#713F12
+    classDef provider fill:#ECFDF5,stroke:#059669,stroke-width:2px,color:#064E3B
+    classDef delivery fill:#F5F3FF,stroke:#7C3AED,stroke-width:2px,color:#4C1D95
+
+    class P1_R,P2_R runtime
+    class P1_I,P2_I identity
+    class P1_P,P2_P provider
+    class P1_D,P2_D delivery
+```
 
 | Dimension | `github-agent` (GitHub Specialist) | `salesforce-agent` (Salesforce Specialist) |
 | :--- | :--- | :--- |
@@ -95,24 +159,14 @@ Because the two specialist agents run on different serverless compute platforms,
 | **Governing IAM Role** | `roles/agentidentity.user` on `github-mcp-auth-provider` | `roles/agentidentity.user` on `salesforce-2lo-auth-provider` |
 | **Secrets in `.env` / Image** | **None** (only `GITHUB_AUTH_PROVIDER_URI` & `GITHUB_MCP_URL`) | **None** (only `SALESFORCE_AUTH_PROVIDER_URI` & `SALESFORCE_DOMAIN`) |
 
-<p align="center">
-  <img src="assets/two-runtimes-two-identities.png" alt="Agent Runtime SPIFFE Principal and Cloud Run Service Account Granted Access to Auth Manager Providers" width="850" />
-  <br />
-  <em>Figure 2 — Both runtimes enforce the same least-privilege IAM boundary on Auth Manager while authenticating with their native platform identities (SPIFFE principal on Agent Runtime vs. Service Account on Cloud Run).</em>
-</p>
-
 ---
 
 ## Repository Structure & Navigation
 
 ```text
 gcp-agent-identity-foundations/
-├── README.md                                    # Executive summary, high-level architecture & visual overview
+├── README.md                                    # Executive summary, system architecture & visual comparison
 ├── ARCHITECTURE.md                              # Deep-dive design, sequence flows, refactoring & lab guide
-├── assets/                                      # Architecture & runtime sequence diagrams
-│   ├── before-after-auth-manager.png
-│   ├── two-runtimes-two-identities.png
-│   └── salesforce-2lo-auth-flow.png
 └── agents/
     ├── github-agent/                            # Vertex AI Agent Runtime A2A specialist (GitHub MCP)
     │   ├── .env.example                         # Sanitized configuration template (zero secrets)
@@ -142,6 +196,6 @@ gcp-agent-identity-foundations/
 ### Dive Deeper in [`ARCHITECTURE.md`](./ARCHITECTURE.md)
 - **[Core Architectural Concepts](./ARCHITECTURE.md#1-core-architectural-concepts)** — Separating workload identity (SPIFFE vs. ADC) from IAM-governed credential storage.
 - **[Detailed Runtime Workflows](./ARCHITECTURE.md#2-detailed-runtime-workflows)** — End-to-end sequence diagrams for both MCP header injection and `AuthenticatedFunctionTool` OAuth token delivery.
-- **[Code Refactoring Deep Dive](./ARCHITECTURE.md#3-code-refactoring-deep-dive)** — Exact Python & dependency changes removing hardcoded credentials and token-caching boilerplate.
+- **[Code Refactoring Deep Dive](./ARCHITECTURE.md#3-code-refactoring-deep-dive)** — Exact Python, deployment workflow, and dependency changes removing hardcoded credentials.
 - **[IAM, APIs & Governance Matrix](./ARCHITECTURE.md#4-iam-apis--security-governance-matrix)** — Required Google Cloud APIs, SPIFFE/SA member strings, and least-privilege role bindings.
 - **[Step-by-Step Implementation Guide](./ARCHITECTURE.md#5-step-by-step-implementation-guide)** — Reproducible CLI instructions (Tasks 1–5), verification checks, and troubleshooting.
